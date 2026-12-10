@@ -173,11 +173,15 @@ def load_geocode_cache(path: Path) -> dict[str, tuple[float, float, bool]]:
     if not path.exists():
         return {}
     cached = pd.read_csv(path, encoding="utf-8")
-    exact = cached["exact"] if "exact" in cached.columns else pd.Series(False, index=cached.index)
+    if "exact" not in cached.columns:
+        # Кэш от старой версии: свободный запрос без проверки дома — пере-геокодируем
+        log.warning("Кэш %s старого формата (без проверки номера дома) — адреса будут "
+                    "геокодированы заново, файл перезапишется", path)
+        return {}
     return {
         a: (float(lat), float(lon), bool(e))
-        for a, lat, lon, e in zip(cached["address"], cached["lat"], cached["lon"], exact,
-                                  strict=True)
+        for a, lat, lon, e in zip(cached["address"], cached["lat"], cached["lon"],
+                                  cached["exact"], strict=True)
     }
 
 
