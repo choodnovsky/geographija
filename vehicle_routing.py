@@ -16,14 +16,18 @@
 from __future__ import annotations
 
 import argparse
+import gzip
+import io
 import logging
 import math
+import pickle
 import re
 import sys
 from dataclasses import dataclass, fields, replace
 from datetime import datetime
 from html import escape
 from pathlib import Path
+from urllib.parse import quote
 
 import folium
 from branca.element import MacroElement
@@ -50,9 +54,10 @@ HOUR = 3600
 class Config:
     # пути
     input_csv: Path = Path("deliveries_input.csv")
-    graph_path: Path = Path("graph/moscow.graphml")
+    graph_path: Path = Path("graph/moscow_service.graphml")
     output_dir: Path = Path("result")
     geocode_cache: Path = Path("cache/geocode.csv")
+    manual_coords: Path = Path("manual_coords.csv")  # ручные координаты спорных адресов
     pages_dir: Path | None = Path("docs")  # копия карты для GitHub Pages; None — не писать
 
     # склад
@@ -113,16 +118,25 @@ def hhmm(seconds: float) -> str:
 # ================================================================
 
 
-def read_deliveries(path: Path) -> pd.DataFrame:
-    if not path.exists():
-        raise InputDataError(
-            f"Файл {path} не найден. Нужен CSV с колонкой 'address', например:\n"
-            "address\nМосква ул. Тверская 1"
-        )
-    df = pd.read_csv(path, encoding="utf-8-sig")  # utf-8-sig — на случай BOM от Excel
+def read_deliveries(source) -> pd.DataFrame:
+    """CSV с колонкой address (опц. lat, lon). source — путь или файловый объект
+    (например, загруженный в Streamlit). Разделитель «,» или «;» (русский Excel)."""
+    if isinstance(source, (str, Path)):
+        path = Path(source)
+        if not path.exists():
+            raise InputDataError(
+                f"Файл {path} не найден. Нужен CSV с колонкой 'address', например:\n"
+                "address\nМосква ул. Тверская 1"
+            )
+        raw = path.read_bytes()
+    else:
+        raw = source.read()
+    text = raw.decode("utf-8-sig") if isinstance(raw, bytes) else raw  # BOM от Excel
+    sep = ";" if ";" in text.splitlines()[0] else ","
+    df = pd.read_csv(io.StringIO(text), sep=sep)
     df.columns = [str(c).strip().lower() for c in df.columns]
     if "address" not in df.columns:
-        raise InputDataError(f"В {path} нет колонки 'address' (есть: {list(df.columns)})")
+        raise InputDataError(f"В файле нет колонки 'address' (есть: {list(df.columns)})")
 
     df = df.dropna(subset=["address"]).copy()
     df["address"] = df["address"].astype(str).str.strip()
@@ -191,37 +205,153 @@ def save_geocode_cache(path: Path, cache: dict[str, tuple[float, float, bool]]) 
     pd.DataFrame(rows, columns=["address", "lat", "lon", "exact"]).to_csv(path, index=False)
 
 
-def geocode_one(address: str, geocode, cfg: Config) -> tuple[float, float, bool] | None:
-    """Структурированный запрос (улица + дом отдельно), из кандидатов — тот,
-    у которого совпал номер дома. Иначе — свободный запрос. exact=False,
-    если дом не подтверждён и точка, скорее всего, где-то на улице."""
+def same_house(requested: str, found: str) -> bool:
+    """«7» ≈ «7/5с1», «55» ≈ «55к2»: совпадает основной номер (и литера, если запрошена).
+    В OSM у дома часто дробь, корпус или строение, которых нет в заявке."""
+    req, got = norm_house(requested), norm_house(found)
+    if not got:
+        return False
+    if req == got:
+        return True
+    req_main = re.match(r"\d+[а-яё]?", req)
+    got_main = re.match(r"\d+[а-яё]?", got)
+    if not req_main or not got_main:
+        return False
+    if req_main.group() == got_main.group():
+        return True
+    # запрошено «31» без литеры, найдено «31г» — тот же дом
+    return req_main.group().isdigit() and re.match(r"\d+", got).group() == req_main.group()
+
+
+def geocode_one(address: str, geocode, cfg: Config) -> tuple[float, float, bool, str] | None:
+    """Сначала структурированный запрос (улица и дом отдельно), затем свободный.
+    Берётся первый кандидат с совпавшим номером дома. exact=False — дом не
+    подтверждён, точка где-то на улице."""
     opts = dict(country_codes="ru", viewbox=MOSCOW_VIEWBOX, bounded=True,
                 addressdetails=True, exactly_one=False, limit=5)
     parsed = parse_address(address, cfg.city)
-    candidates = []
     if parsed:
         street, house = parsed
-        candidates = geocode({"street": f"{house} {street}", "city": cfg.city}, **opts) or []
-        for loc in candidates:
-            found = loc.raw.get("address", {}).get("house_number", "")
-            if norm_house(found) == norm_house(house):
-                return loc.latitude, loc.longitude, True
-        free_query = f"{street} {house}, {cfg.city}"
+        queries = [{"street": f"{house} {street}", "city": cfg.city},
+                   f"{street} {house}, {cfg.city}"]
     else:
-        free_query = address if cfg.city.lower() in address.lower() else f"{cfg.city}, {address}"
-    if not candidates:
-        candidates = geocode(free_query, **opts) or []
-    if not candidates:
+        house = None
+        queries = [address if cfg.city.lower() in address.lower() else f"{cfg.city}, {address}"]
+
+    first = None
+    for query in queries:
+        candidates = geocode(query, **opts) or []
+        first = first or (candidates[0] if candidates else None)
+        if house is None:
+            break
+        for loc in candidates:
+            if same_house(house, loc.raw.get("address", {}).get("house_number", "")):
+                return loc.latitude, loc.longitude, True, ""
+    if first is None:
         return None
-    return candidates[0].latitude, candidates[0].longitude, False
+    found = first.raw.get("address", {})
+    desc = f"{found.get('road', '?')}, дом {found.get('house_number', 'не указан')}"
+    return first.latitude, first.longitude, False, desc
 
 
-def geocode_missing(df: pd.DataFrame, cfg: Config) -> pd.DataFrame:
-    """Заполняет пустые lat/lon через Nominatim. Найденное сохраняется в кэш.
-    Колонка approx — адрес найден неточно (дом не подтверждён)."""
+# ---- ручные координаты ----
+# Спорные адреса скрипт сам дописывает в manual_coords.csv со ссылкой на Яндекс Карты.
+# Остаётся открыть ссылку, скопировать координаты точки («55.757123, 37.615456»)
+# в колонку coords — при следующих запусках адрес берётся отсюда.
+MANUAL_COLUMNS = ["address", "coords", "yandex"]
+COORDS_RE = re.compile(r"(-?\d+\.\d+)\s*[,;\s]\s*(-?\d+\.\d+)")
+
+
+def parse_coords(text: str) -> tuple[float, float] | None:
+    """«55.757123, 37.615456» → (lat, lon). Перепутанный порядок исправляется."""
+    m = COORDS_RE.search(str(text))
+    if not m:
+        return None
+    a, b = float(m.group(1)), float(m.group(2))
+    (lat_min, lon_min), (lat_max, lon_max) = MOSCOW_VIEWBOX
+    for lat, lon in ((a, b), (b, a)):
+        if lat_min <= lat <= lat_max and lon_min <= lon <= lon_max:
+            return lat, lon
+    return None
+
+
+def read_manual(path: Path) -> pd.DataFrame:
+    if not path.exists():
+        return pd.DataFrame(columns=MANUAL_COLUMNS)
+    df = pd.read_csv(path, sep=None, engine="python", encoding="utf-8-sig", dtype=str)
+    df.columns = [str(c).strip().lower() for c in df.columns]
+    for col in MANUAL_COLUMNS:
+        if col not in df.columns:
+            df[col] = ""
+    return df[MANUAL_COLUMNS].fillna("")
+
+
+def load_manual_coords(path: Path) -> dict[str, tuple[float, float]]:
+    coords = {}
+    for row in read_manual(path).itertuples(index=False):
+        if not row.coords.strip():
+            continue
+        parsed = parse_coords(row.coords)
+        if parsed is None:
+            log.warning("%s: не разобраны координаты %r для «%s» — нужен формат "
+                        "«55.757123, 37.615456» в пределах Москвы", path, row.coords, row.address)
+            continue
+        coords[row.address.strip()] = parsed
+    return coords
+
+
+def add_to_manual(path: Path, addresses: list[str]) -> int:
+    """Дописывает адреса с пустыми координатами и ссылкой на Яндекс. Уже внесённые не дублирует."""
+    current = read_manual(path)
+    known = set(current["address"].str.strip())
+    new = [a for a in dict.fromkeys(addresses) if a not in known]
+    if not new:
+        return 0
+    rows = pd.DataFrame({
+        "address": new,
+        "coords": "",
+        "yandex": [f"https://yandex.ru/maps/?text={quote(a)}" for a in new],
+    })
+    # «;» и utf-8-sig — чтобы файл нормально открывался в русском Excel
+    pd.concat([current, rows], ignore_index=True).to_csv(
+        path, sep=";", index=False, encoding="utf-8-sig"
+    )
+    return len(new)
+
+
+def set_manual_coords(path: Path, coords: dict[str, tuple[float, float]]) -> None:
+    """Записывает координаты адресов в manual_coords.csv (обновляет или добавляет строки)."""
+    current = read_manual(path)
+    for address, (lat, lon) in coords.items():
+        value = f"{lat:.6f}, {lon:.6f}"
+        hit = current["address"].str.strip() == address
+        if hit.any():
+            current.loc[hit, "coords"] = value
+        else:
+            current.loc[len(current)] = [address, value,
+                                         f"https://yandex.ru/maps/?text={quote(address)}"]
+    current.to_csv(path, sep=";", index=False, encoding="utf-8-sig")
+
+
+def geocode_missing(
+    df: pd.DataFrame, cfg: Config, progress=None, keep_unlocated: bool = False
+) -> pd.DataFrame:
+    """Заполняет пустые lat/lon: ручные координаты → кэш → Nominatim.
+    Колонка approx — адрес найден неточно (дом не подтверждён).
+    progress(n, total, address) — для индикатора; keep_unlocated — не выбрасывать
+    ненайденные адреса (нужно интерфейсу, чтобы предложить ввести координаты)."""
     df = df.copy()
     df["approx"] = False
     missing = df["lat"].isna() | df["lon"].isna()
+
+    manual = load_manual_coords(cfg.manual_coords) if missing.any() else {}
+    from_manual = missing & df["address"].isin(manual.keys())
+    if from_manual.any():
+        df.loc[from_manual, "lat"] = df.loc[from_manual, "address"].map(lambda a: manual[a][0])
+        df.loc[from_manual, "lon"] = df.loc[from_manual, "address"].map(lambda a: manual[a][1])
+        log.info("Координаты из %s: %d", cfg.manual_coords, int(from_manual.sum()))
+        missing &= ~from_manual
+
     if missing.any():
         cache = load_geocode_cache(cfg.geocode_cache)
         todo = sorted(set(df.loc[missing, "address"]) - cache.keys())
@@ -239,6 +369,8 @@ def geocode_missing(df: pd.DataFrame, cfg: Config) -> pd.DataFrame:
             )
             try:
                 for n, address in enumerate(todo, 1):
+                    if progress:
+                        progress(n, len(todo), address)
                     try:
                         found = geocode_one(address, geocode, cfg)
                     except Exception as exc:  # сетевые ошибки не должны ронять весь прогон
@@ -247,11 +379,11 @@ def geocode_missing(df: pd.DataFrame, cfg: Config) -> pd.DataFrame:
                     if found is None:
                         log.warning("[%d/%d] адрес не найден: %s", n, len(todo), address)
                         continue
-                    lat, lon, exact = found
+                    lat, lon, exact, desc = found
                     cache[address] = (round(lat, 6), round(lon, 6), exact)
                     if not exact:
-                        log.warning("[%d/%d] дом не найден, точка приблизительная: %s",
-                                    n, len(todo), address)
+                        log.warning("[%d/%d] дом не найден, точка приблизительная: %s "
+                                    "(Nominatim нашёл: %s)", n, len(todo), address, desc)
             finally:
                 save_geocode_cache(cfg.geocode_cache, cache)  # прогресс не теряется при Ctrl+C
 
@@ -263,13 +395,16 @@ def geocode_missing(df: pd.DataFrame, cfg: Config) -> pd.DataFrame:
         ).fillna(False).astype(bool)
 
     bad = df["lat"].isna() | df["lon"].isna()
-    if bad.any():
+    if bad.any() and not keep_unlocated:
         log.warning("Отброшено %d адресов без координат: %s",
                     int(bad.sum()), "; ".join(df.loc[bad, "address"]))
-    if df["approx"].any():
-        log.warning("Приблизительных адресов: %d (дом не найден) — проверьте или задайте lat/lon",
-                    int(df["approx"].sum()))
-    return df[~bad].reset_index(drop=True)
+    disputed = df.loc[bad | df["approx"], "address"].tolist()
+    if disputed:
+        added = add_to_manual(cfg.manual_coords, disputed)
+        log.warning("Спорных адресов: %d (новых в %s: %d). Откройте ссылку на Яндекс Карты, "
+                    "скопируйте координаты в колонку coords и запустите скрипт снова",
+                    len(disputed), cfg.manual_coords, added)
+    return (df if keep_unlocated else df[~bad]).reset_index(drop=True)
 
 
 # ================================================================
@@ -277,20 +412,64 @@ def geocode_missing(df: pd.DataFrame, cfg: Config) -> pd.DataFrame:
 # ================================================================
 
 
+def compact_path(path: Path) -> Path:
+    """graph/moscow.graphml → graph/moscow.pkl.gz"""
+    return Path(path).with_name(Path(path).name.split(".graphml")[0].split(".pkl")[0] + ".pkl.gz")
+
+
+def compact_graph(G: nx.MultiDiGraph) -> nx.MultiDiGraph:
+    """Только то, что нужно маршрутам: координаты узлов и длины рёбер.
+    Геометрия, названия и теги osmnx занимают ~90% памяти: граф с дворами
+    вместо 4,6 ГБ занимает ~0,5 ГБ и грузится за секунду."""
+    H = nx.MultiDiGraph(crs=G.graph.get("crs", "epsg:4326"))
+    H.add_nodes_from((n, {"x": float(d["x"]), "y": float(d["y"])}) for n, d in G.nodes(data=True))
+    H.add_edges_from((u, v, {"length": float(length)})
+                     for u, v, length in G.edges(data="length", default=np.inf))
+    return H
+
+
 def load_road_graph(path: Path) -> nx.MultiDiGraph:
-    """Наибольшая сильно связная компонента — между любыми узлами есть путь."""
-    if not path.exists():
+    """Граф дорог: наибольшая сильно связная компонента, только нужные поля.
+
+    Ищет по порядку: компактный moscow.pkl.gz (см. --compact), moscow.graphml,
+    moscow.graphml.gz."""
+    path = Path(path)
+    compact = compact_path(path)
+    if compact.exists():
+        with gzip.open(compact, "rb") as f:
+            G = pickle.load(f)  # свой файл из репозитория
+        log.info("Граф %s: %d узлов, %d рёбер", compact, len(G), G.number_of_edges())
+        return G
+
+    raw = path.with_name(compact.name.replace(".pkl.gz", ".graphml"))
+    gz = raw.with_name(raw.name + ".gz")
+    if raw.exists():
+        G = ox.load_graphml(raw)
+    elif gz.exists():
+        with gzip.open(gz, "rt", encoding="utf-8") as f:
+            G = ox.load_graphml(graphml_str=f.read())
+    else:
         raise InputDataError(
             f"Граф {path} не найден. Скачайте его один раз:\n"
             "  python -c \"import osmnx as ox; ox.save_graphml(ox.graph_from_place("
-            f"'Moscow, Russia', network_type='drive'), '{path}')\""
+            f"'Moscow, Russia', network_type='drive'), '{raw}')\"\n"
+            f"и сожмите: python vehicle_routing.py -g {raw} --compact"
         )
-    G = ox.load_graphml(path)
     n_before = len(G)
-    G = ox.truncate.largest_component(G, strongly=True)
+    G = compact_graph(ox.truncate.largest_component(G, strongly=True))
     log.info("Граф: %d узлов, %d рёбер (отброшено несвязных узлов: %d)",
              len(G), G.number_of_edges(), n_before - len(G))
     return G
+
+
+def save_compact_graph(path: Path) -> Path:
+    """Конвертирует graphml в компактный .pkl.gz рядом с ним."""
+    G = load_road_graph(Path(path).with_name(Path(path).name.split(".pkl")[0]))
+    out = compact_path(path)
+    with gzip.open(out, "wb", compresslevel=6) as f:
+        pickle.dump(G, f, protocol=pickle.HIGHEST_PROTOCOL)
+    log.info("Компактный граф → %s (%.1f МБ)", out, out.stat().st_size / 1e6)
+    return out
 
 
 def node_latlon(G: nx.MultiDiGraph, node: int) -> tuple[float, float]:
@@ -520,14 +699,18 @@ def schedule(courier: int, order: list[int], p: Problem, cfg: Config) -> Route:
     )
 
 
-def plan_routes(p: Problem, labels: np.ndarray, cfg: Config) -> list[Route]:
+def plan_routes(p: Problem, labels: np.ndarray, cfg: Config, progress=None) -> list[Route]:
+    """progress(n, total) — после каждой зоны (OR-Tools думает solver_time_limit_s на зону)."""
     routes = []
-    for zone in sorted(set(labels.tolist())):
+    zones = sorted(set(labels.tolist()))
+    for zone in zones:
         members = (np.flatnonzero(labels == zone) + 1).tolist()
         r = schedule(len(routes) + 1, solve_tsp(members, p, cfg.solver_time_limit_s), p, cfg)
         routes.append(r)
         log.info("Курьер %d: %d остановок, %.1f км, %.1f ч",
                  r.courier, len(r.stops), r.distance_m / 1000, r.total_s / HOUR)
+        if progress:
+            progress(len(routes), len(zones))
     return routes
 
 
@@ -702,12 +885,16 @@ def parse_args(argv: list[str] | None = None) -> Config:
     ap.add_argument("-i", "--input", dest="input_csv", type=Path, default=d.input_csv,
                     help="CSV с колонкой address (опц. lat, lon)")
     ap.add_argument("-g", "--graph", dest="graph_path", type=Path, default=d.graph_path)
+    ap.add_argument("--compact", action="store_true",
+                    help="сжать граф -g в компактный .pkl.gz (для GitHub и облака) и выйти")
     ap.add_argument("-o", "--output-dir", type=Path, default=d.output_dir)
     ap.add_argument("--pages-dir", type=Path, default=d.pages_dir,
                     help="куда положить index.html для GitHub Pages (по умолчанию docs)")
     ap.add_argument("--no-pages", dest="pages_dir", action="store_const", const=None,
                     help="не писать карту для GitHub Pages")
     ap.add_argument("--geocode-cache", type=Path, default=d.geocode_cache)
+    ap.add_argument("--manual-coords", type=Path, default=d.manual_coords,
+                    help="CSV с ручными координатами спорных адресов")
     ap.add_argument("--depot", nargs=2, type=float, metavar=("LAT", "LON"),
                     default=(d.depot_lat, d.depot_lon))
     ap.add_argument("--depot-name", default=d.depot_name)
@@ -744,6 +931,9 @@ def parse_args(argv: list[str] | None = None) -> Config:
 def main(argv: list[str] | None = None) -> int:
     cfg = parse_args(argv)
     try:
+        if "--compact" in (sys.argv[1:] if argv is None else argv):
+            save_compact_graph(cfg.graph_path)
+            return 0
         report = run(cfg)
     except InputDataError as exc:
         log.error("%s", exc)

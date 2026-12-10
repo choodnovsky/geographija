@@ -8,10 +8,19 @@ __pycache__/
 .ruff_cache/
 
 # тяжёлые и генерируемые данные
-graph/
+# графы — только компактные .pkl.gz (python vehicle_routing.py -g ... --compact);
+# исходный moscow_service.graphml — 216 МБ, больше лимита GitHub
+graph/*
+!graph/*.pkl.gz
 cache/
 result/
 logs/
+
+# ручные координаты и кэш в облаке живут в ветке data (см. github_store.py)
+manual_coords.csv
+
+# секреты Streamlit (токен GitHub)
+.streamlit/secrets.toml
 
 # локальные настройки Claude Code
 .claude/settings.local.json
