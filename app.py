@@ -63,21 +63,45 @@ def get_graph(path: str):
 SYNCED = {"cache/geocode.csv": BASE.geocode_cache, "manual_coords.csv": BASE.manual_coords}
 
 
+def github_error(exc: Exception) -> str:
+    """Понятное объяснение ошибок GitHub API — чаще всего это права токена."""
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    if status == 401:
+        return ("GitHub не принял токен (401): он неверный или истёк. Создайте новый и "
+                "обновите Secrets приложения.")
+    if status in (403, 404):
+        return (f"GitHub отказал токену ({status}): нет прав на запись в репозиторий. "
+                "Нужен fine-grained токен с доступом к этому репозиторию и правом "
+                "Repository permissions → Contents: Read and write. "
+                "Кэш адресов пока не будет сохраняться между перезапусками.")
+    return str(exc)
+
+
+MERGERS = {"cache/geocode.csv": vr.merge_geocode_caches,
+           "manual_coords.csv": vr.merge_manual_files}
+
+
 @st.cache_resource(show_spinner="Загружаю кэш адресов из GitHub...")
 def get_store() -> GitHubStore | None:
     """Хранилище в ветке GitHub — только если в секретах есть [github]. Локально — None,
-    файлы просто лежат на диске."""
+    файлы просто лежат на диске. Файлы из ветки сливаются с локальными, а не
+    перезаписывают их, и объединённая версия сразу отправляется обратно."""
     try:
         conf = st.secrets["github"]
     except Exception:  # секретов нет — локальный запуск
         return None
     store = GitHubStore(conf["token"], conf["repo"], conf.get("branch", "data"))
+    store.error = None
     try:
         store.ensure_branch()
         for remote, local in SYNCED.items():
-            store.download(remote, local)
+            tmp = local.with_name(local.name + ".remote")
+            if store.download(remote, tmp):
+                MERGERS[remote](local, tmp)
+                tmp.unlink()
+            store.upload(remote, local, "Кэш адресов: слияние при старте")
     except Exception as exc:
-        st.warning(f"Не удалось загрузить кэш из GitHub: {exc}")
+        store.error = github_error(exc)
     return store
 
 
@@ -88,14 +112,31 @@ def sync(message: str) -> None:
     try:
         for remote, local in SYNCED.items():
             store.upload(remote, local, message)
+        store.error = None
     except Exception as exc:
-        st.warning(f"Не удалось сохранить кэш в GitHub (в этот раз он не запомнится): {exc}")
+        already_shown = store.error is not None  # красная плашка вверху уже есть
+        store.error = github_error(exc)
+        if not already_shown:
+            st.error(f"Не удалось сохранить в GitHub — после перезапуска это пропадёт. "
+                     f"{store.error}")
+
+
+def storage_status() -> None:
+    if store is None:
+        st.caption("Кэш адресов и ручные координаты хранятся на диске этого компьютера.")
+    elif store.error:
+        st.error("Кэш адресов НЕ сохраняется: после перезапуска приложения вписанные "
+                 f"координаты пропадут. {store.error}")
+    else:
+        st.caption(f"Кэш адресов и ручные координаты сохраняются в GitHub "
+                   f"(ветка `{store.branch}`).")
 
 
 store = get_store()
 state = st.session_state
 st.title("Маршруты доставки")
 st.caption(f"Склад: {BASE.depot_name} ({BASE.depot_lat:.5f}, {BASE.depot_lon:.5f})")
+storage_status()
 
 # ================================================================
 # 1. ЗАГРУЗКА И КООРДИНАТЫ

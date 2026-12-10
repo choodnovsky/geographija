@@ -333,6 +333,33 @@ def set_manual_coords(path: Path, coords: dict[str, tuple[float, float]]) -> Non
     current.to_csv(path, sep=";", index=False, encoding="utf-8-sig")
 
 
+def merge_manual_files(target: Path, other: Path) -> None:
+    """Сливает два manual_coords.csv в target. Вписанные координаты не теряются:
+    при конфликте выигрывает target, пустое значение не затирает заполненное."""
+    rows: dict[str, dict] = {}
+    for src in (other, target):  # target последним — его значения приоритетнее
+        for row in read_manual(src).to_dict("records"):
+            key = row["address"].strip()
+            if not key:
+                continue
+            if key in rows and not str(row["coords"]).strip():
+                continue
+            rows[key] = row
+    if rows:
+        pd.DataFrame(list(rows.values()), columns=MANUAL_COLUMNS).to_csv(
+            target, sep=";", index=False, encoding="utf-8-sig")
+
+
+def merge_geocode_caches(target: Path, other: Path) -> None:
+    """Сливает два кэша геокодинга в target; точная координата важнее приблизительной."""
+    merged = load_geocode_cache(other)
+    for address, value in load_geocode_cache(target).items():
+        if address not in merged or value[2] or not merged[address][2]:
+            merged[address] = value
+    if merged:
+        save_geocode_cache(target, merged)
+
+
 def geocode_missing(
     df: pd.DataFrame, cfg: Config, progress=None, keep_unlocated: bool = False
 ) -> pd.DataFrame:

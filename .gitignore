@@ -1,4 +1,5 @@
 # окружение и IDE
+.env
 .venv/
 .idea/
 .DS_Store
