@@ -1,0 +1,10 @@
+# Зависимости vehicle_routing.py
+folium==1.0.0
+geopy==2.5.0
+networkx==3.7
+numpy==2.5.5
+ortools==9.15.6755
+osmnx==2.2.0
+pandas==3.1.2
+scikit-learn==1.10.0
+scipy==1.18.1
