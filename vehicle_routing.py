@@ -26,6 +26,8 @@ from html import escape
 from pathlib import Path
 
 import folium
+from branca.element import MacroElement
+from jinja2 import Template
 import networkx as nx
 import numpy as np
 import osmnx as ox
@@ -593,13 +595,25 @@ COLORS = [
 ]  # fmt: skip
 
 
+class NoAttributionPrefix(MacroElement):
+    """attributionControl.setPrefix(false) — рендерится после создания карты."""
+
+    _template = Template(
+        "{% macro script(this, kwargs) %}"
+        "{{ this._parent.get_name() }}.attributionControl.setPrefix(false);"
+        "{% endmacro %}"
+    )
+
+
 def build_map(G: nx.MultiDiGraph, p: Problem, routes: list[Route], cfg: Config) -> folium.Map:
     depot = (cfg.depot_lat, cfg.depot_lon)
     m = folium.Map(location=depot, zoom_start=11, tiles="OpenStreetMap")
-    # Leaflet добавляет флаг в атрибуцию через JS — прячем стилем
+    # Убираем префикс атрибуции «Leaflet» вместе с флагом; «© OpenStreetMap» остаётся —
+    # её требует лицензия тайлов. CSS — запасной вариант, если скрипт не отработает.
     m.get_root().header.add_child(folium.Element(
         "<style>.leaflet-attribution-flag{display:none!important}</style>"
     ))
+    m.add_child(NoAttributionPrefix())
     folium.Marker(
         depot,
         popup=f"<b>{escape(cfg.depot_name)}</b>",
