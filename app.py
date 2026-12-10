@@ -81,16 +81,38 @@ MERGERS = {"cache/geocode.csv": vr.merge_geocode_caches,
            "manual_coords.csv": vr.merge_manual_files}
 
 
+DEFAULT_REPO = "choodnovsky/geographija"
+SECRETS_HELP = ('В Settings → Secrets приложения должно быть:\n\n'
+                '```toml\n[github]\ntoken = "github_pat_..."\n```')
+
+
+def read_github_secrets() -> tuple[tuple[str, str, str] | None, str | None]:
+    """→ ((token, repo, branch) или None, описание проблемы или None).
+    Понимает [github] token/repo/branch и плоский GITHUB_TOKEN; repo по умолчанию — этот."""
+    try:
+        secrets = st.secrets.to_dict()
+    except Exception:  # файла секретов нет — обычный локальный запуск
+        return None, None
+    section = secrets.get("github")
+    section = section if isinstance(section, dict) else {}
+    token = section.get("token") or secrets.get("GITHUB_TOKEN") or secrets.get("github_token")
+    if not token:
+        if secrets:
+            return None, "В секретах не найден токен GitHub, кэш адресов не сохраняется. " + SECRETS_HELP
+        return None, None
+    repo = section.get("repo") or secrets.get("GITHUB_REPO") or DEFAULT_REPO
+    return (str(token).strip(), str(repo).strip(), section.get("branch") or "data"), None
+
+
 @st.cache_resource(show_spinner="Загружаю кэш адресов из GitHub...")
 def get_store() -> GitHubStore | None:
     """Хранилище в ветке GitHub — только если в секретах есть [github]. Локально — None,
     файлы просто лежат на диске. Файлы из ветки сливаются с локальными, а не
     перезаписывают их, и объединённая версия сразу отправляется обратно."""
-    try:
-        conf = st.secrets["github"]
-    except Exception:  # секретов нет — локальный запуск
+    conf, _ = read_github_secrets()
+    if conf is None:
         return None
-    store = GitHubStore(conf["token"], conf["repo"], conf.get("branch", "data"))
+    store = GitHubStore(*conf)
     store.error = None
     try:
         store.ensure_branch()
@@ -122,7 +144,10 @@ def sync(message: str) -> None:
 
 
 def storage_status() -> None:
-    if store is None:
+    problem = read_github_secrets()[1]
+    if problem:
+        st.error(problem)
+    elif store is None:
         st.caption("Кэш адресов и ручные координаты хранятся на диске этого компьютера.")
     elif store.error:
         st.error("Кэш адресов НЕ сохраняется: после перезапуска приложения вписанные "
@@ -184,14 +209,16 @@ if (approx | not_found).any():
     st.subheader("Спорные адреса")
     st.write(
         "Откройте адрес в Яндекс Картах, кликните по дому и вставьте координаты "
-        "(например, `55.762215, 37.613020`) в колонку «Координаты». Пустая строка — "
-        "оставить примерную точку; ненайденные без координат в маршрут не попадут. "
-        "Введённое запоминается для следующих запусков."
+        "(например, `55.762215, 37.613020`) в колонку «Координаты». Если примерная точка "
+        "устраивает — отметьте «Оставить», и адрес больше не будет спорным. "
+        "Ненайденные без координат в маршрут не попадут. Всё запоминается для следующих запусков."
     )
     disputed = df.loc[approx | not_found, ["address"]].copy()
     disputed["Статус"] = ["не найден" if nf else "примерно" for nf in not_found[disputed.index]]
     disputed["Координаты"] = ""
+    disputed["Оставить"] = False
     disputed["Яндекс"] = [f"https://yandex.ru/maps/?text={quote(a)}" for a in disputed["address"]]
+    disputed = disputed[["address", "Статус", "Координаты", "Оставить", "Яндекс"]]
     edited = st.data_editor(
         disputed,
         hide_index=True,
@@ -201,16 +228,28 @@ if (approx | not_found).any():
             "Координаты": st.column_config.TextColumn(
                 "Координаты", help="Широта, долгота — как показывает Яндекс"
             ),
+            "Оставить": st.column_config.CheckboxColumn(
+                "Оставить", help="Запомнить примерную точку как правильную"
+            ),
             "Яндекс": st.column_config.LinkColumn("Яндекс", display_text="открыть"),
         },
         key=f"disputed_{state.file_id}",
     )
 
-    if st.button("Сохранить координаты"):
+    b1, b2 = st.columns(2)
+    save_clicked = b1.button("Сохранить", type="primary")
+    keep_all = b2.button(f"Оставить все примерные ({int(approx.sum())})",
+                         disabled=not approx.any(),
+                         help="Запомнить все примерные точки как правильные; "
+                              "вписанные координаты тоже сохранятся")
+    if save_clicked or keep_all:
         saved, errors = {}, []
         for idx, row in edited.iterrows():
             text = str(row["Координаты"]).strip()
             if not text:
+                if (keep_all or row["Оставить"]) and approx[idx]:
+                    saved[row["address"]] = (float(df.at[idx, "lat"]), float(df.at[idx, "lon"]))
+                    df.loc[idx, "approx"] = False
                 continue
             coords = vr.parse_coords(text)
             if coords is None:
@@ -221,7 +260,7 @@ if (approx | not_found).any():
         if saved:
             vr.set_manual_coords(BASE.manual_coords, saved)
             state.df, state.result = df, None
-            sync(f"Ручные координаты: {len(saved)} адр.")
+            sync(f"Подтверждённые координаты: {len(saved)} адр.")
         if errors:
             st.error("Не разобраны (нужно «55.762215, 37.613020» в пределах Москвы):\n\n"
                      + "\n\n".join(errors))
