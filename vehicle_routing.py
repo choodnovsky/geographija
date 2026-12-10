@@ -595,7 +595,7 @@ COLORS = [
 
 def build_map(G: nx.MultiDiGraph, p: Problem, routes: list[Route], cfg: Config) -> folium.Map:
     depot = (cfg.depot_lat, cfg.depot_lon)
-    m = folium.Map(location=depot, zoom_start=11, tiles="cartodbpositron")
+    m = folium.Map(location=depot, zoom_start=11, tiles="OpenStreetMap")
     # Leaflet добавляет флаг в атрибуцию через JS — прячем стилем
     m.get_root().header.add_child(folium.Element(
         "<style>.leaflet-attribution-flag{display:none!important}</style>"
